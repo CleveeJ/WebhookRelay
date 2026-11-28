@@ -72,8 +72,8 @@ jobs:
         working-directory: infra
         run: terraform plan -input=false -lock-timeout=5m -out=tfplan
 
-      # Apply only from main; the infra branch and PRs stop at plan.
+      # Apply on main and infra (push or manual run); pull requests stop at plan.
       - name: Terraform apply
-        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        if: (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/infra') && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
         working-directory: infra
         run: terraform apply -input=false -lock-timeout=5m tfplan
