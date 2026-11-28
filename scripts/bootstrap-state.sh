@@ -11,29 +11,8 @@ command -v aws >/dev/null 2>&1 || {
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-# Load .env (CRLF-safe); variables already set in the environment win.
-if [[ -f "$REPO_ROOT/.env" ]]; then
-  saved_names=()
-  saved_values=()
-  for name in AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_DEFAULT_REGION AWS_REGION AWS_PROFILE; do
-    if [[ -n "${!name+x}" ]]; then
-      saved_names+=("$name")
-      saved_values+=("${!name}")
-    fi
-  done
-
-  set -a
-  # shellcheck disable=SC1090
-  . <(tr -d '\r' < "$REPO_ROOT/.env")
-  set +a
-
-  for i in "${!saved_names[@]}"; do
-    export "${saved_names[$i]}=${saved_values[$i]}"
-  done
-fi
-
 if ! ACCOUNT_ID="$(aws sts get-caller-identity --query Account --output text 2>/dev/null)"; then
-  printf 'AWS credentials invalid or expired. Update GitHub secrets AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN (or .env when running locally).\n' >&2
+  printf 'AWS credentials invalid or expired. Start the Learner Lab session, then update GitHub secrets AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN.\n' >&2
   exit 1
 fi
 
