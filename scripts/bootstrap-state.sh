@@ -33,7 +33,7 @@ if [[ -f "$REPO_ROOT/.env" ]]; then
 fi
 
 if ! ACCOUNT_ID="$(aws sts get-caller-identity --query Account --output text 2>/dev/null)"; then
-  printf 'AWS credentials invalid or expired. Start the Learner Lab, open AWS Details -> AWS CLI: Show, and paste the keys into .env.\n' >&2
+  printf 'AWS credentials invalid or expired. Update GitHub secrets AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN (or .env when running locally).\n' >&2
   exit 1
 fi
 
