@@ -1,57 +1,90 @@
 # WebhookRelay
 
-Webhook relay service on AWS: API Gateway HTTP API -> ingestion Lambda -> SQS ->
-delivery Lambda -> destination, with DynamoDB status tracking.
+> 🚧 **Under development.** This project is still being built. The infrastructure
+> is defined in Terraform, but the Lambda handlers are placeholders and the
+> features described below are not working yet.
 
-> Status: project scaffold and Terraform bootstrap. Application infrastructure
-> and handlers are not implemented yet.
+WebhookRelay is a serverless webhook relay service on AWS. Producers send events
+to one API, and WebhookRelay delivers each event to every HTTPS endpoint that
+producer has registered. Failed deliveries are retried and their status can be
+checked at any time, so producers never have to build their own retry and
+delivery-tracking logic.
+
+![WebhookRelay architecture](ARCHITECTURE.png)
+
+## How it works
+
+1. A producer sends an event to `POST /webhooks` with its `x-api-key`.
+2. Amazon API Gateway (HTTP API) passes the request to the **ingestion** Lambda.
+3. Ingestion checks the API key, stores the event in DynamoDB, and puts one
+   message per destination on an SQS queue.
+4. SQS triggers the **delivery** Lambda.
+5. Delivery sends the event to the destination URL with an HTTP POST (5 s
+   timeout) and records the result. Failed deliveries are retried; after 5 failed
+   attempts the message goes to a dead-letter queue (DLQ).
+
+## Features
+
+- **Self-service sign-up**: `POST /producers` returns an API key, shown only once.
+  Only a SHA-256 hash of the key is stored.
+- **Endpoint management**: producers register, list and delete their own
+  destination URLs (`/endpoints`).
+- **Delivery status**: `GET /events` and `GET /events/{event_id}` show each event
+  and the status of every delivery.
+- **Reliable delivery**: SQS with retries, a DLQ, and idempotency keys so a
+  repeated request does not create a duplicate event.
+- **SSRF protection**: only public HTTPS URLs are accepted, checked again before
+  every delivery, and redirects are not followed.
+- **Monitoring**: CloudWatch alarms for a non-empty DLQ and delivery errors, and
+  a log group for every Lambda.
+- **Test receiver**: `POST /mock-receiver` is a fake destination that can simulate
+  errors and timeouts.
+
+## API routes
+
+| Method | Route                       | Description                        |
+| ------ | --------------------------- | ---------------------------------- |
+| POST   | `/producers`                | Sign up and get an API key         |
+| POST   | `/endpoints`                | Register a destination URL         |
+| GET    | `/endpoints`                | List your destination URLs         |
+| DELETE | `/endpoints/{endpoint_id}`  | Remove a destination URL           |
+| POST   | `/webhooks`                 | Send an event                      |
+| GET    | `/events`                   | List your events                   |
+| GET    | `/events/{event_id}`        | Show one event and its deliveries  |
+| POST   | `/mock-receiver`            | Test destination                   |
+
+## Tech stack
+
+- **AWS**: API Gateway (HTTP API), Lambda (Python), SQS, DynamoDB (on-demand),
+  CloudWatch, S3 for Terraform state
+- **Terraform** (>= 1.10) for all infrastructure
+- **GitHub Actions** for `fmt`, `validate`, `plan` and `apply`
+
+The project runs in an AWS Learner Lab account in `us-east-1`, with `LabRole` as
+the IAM role for every Lambda.
 
 ## Repository layout
 
 ```
 services/
-  common/                       Shared helpers
-  ingestion/                    Accepts webhook events
-  delivery/                     Delivers events to the destination
-infra/
-  bootstrap/                    One-time S3 state bucket setup (local state)
-  modules/                      Reusable Terraform modules
-  versions.tf                   Terraform and provider pinning
-  backend.tf                    Partial S3 backend configuration
-  variables.tf                  Root variables
-  main.tf                       Root resources
-  outputs.tf                    Root outputs
-  dev.tfvars                    Non-secret dev values
+  ingestion/        Accepts webhook events (POST /webhooks)
+  delivery/         Delivers events from SQS to destinations
+  signup/           Producer sign-up (POST /producers)
+  endpoints/        Manages destination URLs (/endpoints)
+  status/           Event and delivery status (/events)
+  mock_receiver/    Fake destination for testing
+  common/           Shared helpers
+infra/              Terraform root module (API, Lambda, SQS, DynamoDB, monitoring)
+  modules/          Reusable lambda_function and queue modules
+scripts/
+  bootstrap-state.sh  Creates the S3 bucket for Terraform state
+.github/workflows/  Terraform CI/CD
 ```
-
-## Prerequisites
-
-- Terraform >= 1.10
-- AWS CLI v2
-
-## AWS credentials
-
-This project currently targets an AWS lab account (Vocareum) in `us-east-1`.
-Configure credentials in your shell or `~/.aws`; never commit access keys or
-session tokens. Temporary lab credentials must be refreshed when they expire.
-
-## Bootstrap
-
-The S3 bucket used for Terraform remote state is created once by the bootstrap
-stack, which keeps local state:
-
-```bash
-terraform -chdir=infra/bootstrap init
-terraform -chdir=infra/bootstrap apply -var="aws_region=us-east-1"
-```
-
-The root stack then initializes against that bucket once its name is known.
 
 ## Status
 
-- [x] Repository scaffold
-- [ ] Bootstrap S3 state bucket
-- [ ] Queue and compute modules
-- [ ] Ingestion and delivery services
-- [ ] API Gateway routes
-- [ ] CI/CD
+- [x] Repository scaffold and Terraform state bootstrap
+- [x] Infrastructure: API Gateway, Lambda, SQS, DynamoDB, CloudWatch
+- [x] CI/CD with GitHub Actions
+- [ ] Lambda handler logic (currently placeholders)
+- [ ] End-to-end testing
