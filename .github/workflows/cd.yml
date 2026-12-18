@@ -1,26 +1,12 @@
-name: Terraform
+name: CD
 
 on:
-  push:
-    branches: [main, infra]
-    paths:
-      - "infra/**"
-      - "scripts/**"
-      - "services/**"
-      - ".github/workflows/terraform.yml"
-  pull_request:
-    branches: [main]
-    paths:
-      - "infra/**"
-      - "scripts/**"
-      - "services/**"
-      - ".github/workflows/terraform.yml"
   workflow_dispatch:
 
 permissions:
   contents: read
 
-# One run at a time: they share the same state bucket. Never cancel mid-apply.
+# Shares the state bucket: one deploy at a time, never cancel mid-apply.
 concurrency:
   group: terraform-state
   cancel-in-progress: false
@@ -31,7 +17,11 @@ env:
   AWS_PAGER: ""
 
 jobs:
-  terraform:
+  test:
+    uses: ./.github/workflows/ci.yml
+
+  deploy:
+    needs: test
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -56,24 +46,14 @@ jobs:
           terraform_version: "1.17.0"
           terraform_wrapper: false
 
-      - name: Terraform fmt
-        working-directory: infra
-        run: terraform fmt -check -recursive
-
       - name: Terraform init
         working-directory: infra
         run: terraform init -input=false -reconfigure -backend-config=backend.hcl
-
-      - name: Terraform validate
-        working-directory: infra
-        run: terraform validate
 
       - name: Terraform plan
         working-directory: infra
         run: terraform plan -input=false -lock-timeout=5m -out=tfplan
 
-      # Apply on main and infra (push or manual run); pull requests stop at plan.
       - name: Terraform apply
-        if: (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/infra') && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
         working-directory: infra
         run: terraform apply -input=false -lock-timeout=5m tfplan

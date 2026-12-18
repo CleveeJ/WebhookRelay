@@ -22,3 +22,10 @@ infra/.build/
 
 # Local probe artifacts
 .probe-*/
+
+# Test run artifacts
+tests/tf-outputs.json
+test-results.xml
+.pytest_cache/
+__pycache__/
+.venv/

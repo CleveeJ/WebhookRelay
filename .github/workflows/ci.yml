@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  push:
+    branches: [main, infra]
+    paths:
+      - "infra/**"
+      - "services/**"
+      - "tests/**"
+      - "scripts/**"
+      - ".github/workflows/ci.yml"
+  workflow_call: # lets cd.yml run exactly these tests
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    env:
+      # Fake credentials: this job never touches real AWS.
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+      AWS_DEFAULT_REGION: us-east-1
+      AWS_ENDPOINT_URL: http://localhost:4566
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.17.0"
+          terraform_wrapper: false
+
+      # Separate TF_DATA_DIR: validate must not collide with the MiniStack init in test-local.sh.
+      - name: Terraform fmt / validate
+        working-directory: infra
+        env:
+          TF_DATA_DIR: ${{ runner.temp }}/tf-validate
+        run: |
+          terraform fmt -check -recursive
+          terraform init -backend=false -input=false
+          terraform validate
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - run: pip install -r tests/requirements.txt
+
+      # Warm the Lambda runtime image so the first invoke does not time out on a pull.
+      - name: Pre-pull Lambda runtime image
+        run: docker pull public.ecr.aws/lambda/python:3.12
+
+      # Same pipeline as locally: start MiniStack, terraform apply with the override, then the
+      # integration tests (run from tests/). Lambda containers reach MiniStack through
+      # AWS_ENDPOINT_URL=http://host.docker.internal:4566, which MiniStack injects
+      - name: Test on MiniStack
+        env:
+          PYTEST_ADDOPTS: --junitxml=test-results.xml
+        run: bash scripts/test-local.sh
+
+      - name: MiniStack logs on failure
+        if: failure()
+        run: docker logs ministack 2>&1 | tail -300
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-results
+          path: tests/test-results.xml
+          if-no-files-found: warn
