@@ -9,6 +9,7 @@ def test_register_list_and_delete_endpoint(invoke):
     assert endpoint["endpoint_id"].startswith("ep_")
     assert endpoint["url"] == "https://example.com/hook"
     assert endpoint["active"] is True
+    assert endpoint["signing_secret"].startswith("whsec_")
 
     listed = invoke("endpoints", api_event("GET /endpoints"))
     assert listed["statusCode"] == 200

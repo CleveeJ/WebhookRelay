@@ -17,6 +17,10 @@ def test_message_is_delivered(invoke, outputs, dynamodb):
         "event_id": event_id, "producer_id": PRODUCER_ID, "event_type": "order.created",
         "payload": '{"order_id": "ord_1"}', "status": "QUEUED", "received_at": now_iso(),
         "deliveries": {endpoint_id: {"status": "PENDING", "attempts": 0}}})
+    # Delivery signs every webhook with the endpoint's secret, so the endpoint row must exist.
+    dynamodb.Table(outputs["endpoints_table_name"]).put_item(Item={
+        "producer_id": PRODUCER_ID, "endpoint_id": endpoint_id, "url": TARGET_URL, "active": True,
+        "signing_secret": "whsec_" + "0" * 64, "created_at": now_iso()})
     queue_arn = "arn:aws:sqs:us-east-1:000000000000:" + outputs["queue_url"].rsplit("/", 1)[-1]
 
     resp = invoke("delivery", sqs_event(
