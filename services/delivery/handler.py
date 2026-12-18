@@ -1,49 +1,141 @@
-"""
-Delivery Lambda — triggered by the SQS event source mapping (batch size 1, ReportBatchItemFailures).
-
-PLACEHOLDER: the real logic must work like this:
-
-For each record in event["Records"] (catch every exception per record and never raise
-from handler(): a raise would fail the whole batch):
-
-1. Parse record["body"] -> {"event_id", "endpoint_id", "url"}.
-   attempt = int(record["attributes"]["ApproximateReceiveCount"])   # 1..5
-
-2. Load the event: GetItem EVENTS_TABLE {event_id}.
-   - Missing (TTL-expired) -> treat as success and skip.
-   - deliveries[endpoint_id].status == "DELIVERED" -> skip (SQS is at-least-once, so this is a duplicate).
-
-3. SSRF re-check before each send (DNS may have changed since registration; this blocks DNS rebinding):
-   - The scheme must be https.
-   - Resolve the hostname; EVERY resolved IP must be ipaddress.ip_address(ip).is_global.
-   - Fail -> mark FAILED_PERMANENT (no retry), count the record as handled.
-
-4. POST the payload with urllib.request (no extra dependencies):
-   - timeout = HTTP_TIMEOUT seconds (5; below the Lambda timeout of 10)
-   - headers: Content-Type: application/json, X-Webhook-Event-Id, X-Webhook-Event-Type, X-Webhook-Attempt
-   - Do NOT follow redirects (a redirect could point to an internal IP). Use a custom
-     HTTPRedirectHandler that raises, and treat 3xx as a failure.
-
-5. Classify the result and UpdateItem deliveries.<endpoint_id> = {status, attempts, last_status_code, last_error, updated_at}:
-   - 2xx                                       -> "DELIVERED"
-   - 4xx except 408/429                        -> "FAILED_PERMANENT" (the receiver rejected it; retrying won't help)
-   - 5xx / 408 / 429 / timeout / conn error:
-       attempt < 5   -> "RETRYING" and add {"itemIdentifier": record["messageId"]} to the failures
-                        (SQS redelivers after the 60 s visibility timeout)
-       attempt >= 5  -> "FAILED_PERMANENT" and still add it to the failures, so SQS moves it to the DLQ
-                        (5 = var.max_receive_count; pass it as an env var if that changes)
-
-6. Recompute the top-level event status from the deliveries map:
-   all DELIVERED -> "DELIVERED"; any RETRYING/PENDING -> "RETRYING"; otherwise -> "FAILED_PERMANENT".
-
-Return {"batchItemFailures": [...]}. An empty list means every record succeeded.
-Never log the payload (it may contain customer data); log event_id, endpoint_id, attempt and status code.
-
-Env: EVENTS_TABLE, HTTP_TIMEOUT.
-"""
+import ipaddress
 import json
+import os
+import socket
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+from urllib.parse import urlparse
+
+import boto3
+
+events = boto3.resource("dynamodb").Table(os.environ["EVENTS_TABLE"])
+HTTP_TIMEOUT = float(os.environ.get("HTTP_TIMEOUT", "5"))
+# Must equal the queue's max_receive_count (var.max_receive_count, 5): the last attempt.
+MAX_ATTEMPTS = int(os.environ.get("MAX_ATTEMPTS", "5"))
+
+DELIVERED, RETRYING, FAILED = "DELIVERED", "RETRYING", "FAILED_PERMANENT"
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Never follow a redirect: it could point to an internal address."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, "redirect not followed", headers, fp)
+
+
+_opener = urllib.request.build_opener(_NoRedirect)
+
+
+def _unsafe_reason(url):
+    """None if the URL is a public HTTPS target, otherwise why not (SSRF re-check before every send)."""
+    parsed = urlparse(url)
+    if parsed.scheme != "https" or not parsed.hostname:
+        return "url must be https with a hostname"
+    try:
+        infos = socket.getaddrinfo(parsed.hostname, parsed.port or 443, proto=socket.IPPROTO_TCP)
+    except socket.gaierror:
+        return None  # can't resolve now: let the send fail as a connection error (retried)
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0].split("%")[0])
+        if not ip.is_global:
+            return f"resolves to a non-public address ({ip})"
+    return None
+
+
+def _send(url, item, attempt):
+    """POST the payload. Returns (status_code or None, error or None)."""
+    req = urllib.request.Request(url, data=item["payload"].encode(), method="POST", headers={
+        "Content-Type": "application/json",
+        "X-Webhook-Event-Id": item["event_id"],
+        "X-Webhook-Event-Type": item.get("event_type", ""),
+        "X-Webhook-Attempt": str(attempt),
+    })
+    try:
+        with _opener.open(req, timeout=HTTP_TIMEOUT) as resp:
+            return resp.status, None
+    except urllib.error.HTTPError as exc:
+        return exc.code, f"HTTP {exc.code}"
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        reason = getattr(exc, "reason", exc)
+        return None, f"{type(reason).__name__}: {reason}"[:200]
+
+
+def _classify(code, attempt):
+    """(delivery status, report as batch item failure?)"""
+    if code is not None and 200 <= code < 300:
+        return DELIVERED, False
+    if code is not None and (300 <= code < 400 or (400 <= code < 500 and code not in (408, 429))):
+        return FAILED, False  # redirect or rejected by the receiver: retrying won't help
+    # 5xx, 408, 429, timeout or connection error: retry; the last attempt goes to the DLQ.
+    if attempt < MAX_ATTEMPTS:
+        return RETRYING, True
+    return FAILED, True
+
+
+def _event_status(deliveries):
+    statuses = [d.get("status") for d in deliveries.values()]
+    if statuses and all(s == DELIVERED for s in statuses):
+        return DELIVERED
+    if any(s in (RETRYING, "PENDING") for s in statuses):
+        return RETRYING
+    return FAILED
+
+
+def _record_result(event_id, endpoint_id, status, attempt, code, error):
+    updated = events.update_item(
+        Key={"event_id": event_id},
+        UpdateExpression="SET deliveries.#ep = :d",
+        ExpressionAttributeNames={"#ep": endpoint_id},
+        ExpressionAttributeValues={":d": {
+            "status": status, "attempts": attempt, "last_status_code": code,
+            "last_error": error, "updated_at": datetime.now(timezone.utc).isoformat(),
+        }},
+        ReturnValues="ALL_NEW",
+    )["Attributes"]
+    events.update_item(
+        Key={"event_id": event_id},
+        UpdateExpression="SET #s = :s",
+        ExpressionAttributeNames={"#s": "status"},
+        ExpressionAttributeValues={":s": _event_status(updated.get("deliveries") or {})},
+    )
+
+
+def _process(record):
+    """True if SQS should redeliver this record."""
+    msg = json.loads(record["body"])
+    event_id, endpoint_id, url = msg["event_id"], msg["endpoint_id"], msg["url"]
+    attempt = int(record["attributes"]["ApproximateReceiveCount"])
+
+    item = events.get_item(Key={"event_id": event_id}).get("Item")
+    if not item:
+        return False  # expired by TTL: nothing to deliver
+    if (item.get("deliveries") or {}).get(endpoint_id, {}).get("status") == DELIVERED:
+        return False  # SQS is at-least-once: this is a duplicate
+
+    reason = _unsafe_reason(url)
+    if reason:
+        _record_result(event_id, endpoint_id, FAILED, attempt, None, reason)
+        status, retry, code = FAILED, False, None
+    else:
+        code, error = _send(url, item, attempt)
+        status, retry = _classify(code, attempt)
+        _record_result(event_id, endpoint_id, status, attempt, code, error)
+
+    # Never log the payload (it may contain customer data).
+    print(json.dumps({"event_id": event_id, "endpoint_id": endpoint_id, "attempt": attempt,
+                      "status_code": code, "status": status}))
+    return retry
 
 
 def handler(event, context):
-    print(json.dumps(event))
-    return {"batchItemFailures": []}
+    failures = []
+    for record in event.get("Records", []):
+        try:
+            if _process(record):
+                failures.append({"itemIdentifier": record["messageId"]})
+        except Exception as exc:  # never raise: that would fail the whole batch
+            print(json.dumps({"msg": "record failed", "message_id": record.get("messageId"),
+                              "error": type(exc).__name__}))
+            failures.append({"itemIdentifier": record["messageId"]})
+    return {"batchItemFailures": failures}
