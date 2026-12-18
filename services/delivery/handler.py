@@ -1,7 +1,10 @@
+import hashlib
+import hmac
 import ipaddress
 import json
 import os
 import socket
+import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
@@ -9,7 +12,9 @@ from urllib.parse import urlparse
 
 import boto3
 
-events = boto3.resource("dynamodb").Table(os.environ["EVENTS_TABLE"])
+_ddb = boto3.resource("dynamodb")
+events = _ddb.Table(os.environ["EVENTS_TABLE"])
+endpoints = _ddb.Table(os.environ["ENDPOINTS_TABLE"])
 HTTP_TIMEOUT = float(os.environ.get("HTTP_TIMEOUT", "5"))
 # Must equal the queue's max_receive_count (var.max_receive_count, 5): the last attempt.
 MAX_ATTEMPTS = int(os.environ.get("MAX_ATTEMPTS", "5"))
@@ -43,13 +48,25 @@ def _unsafe_reason(url):
     return None
 
 
-def _send(url, item, attempt):
+def signature(secret, timestamp, body):
+    """X-Webhook-Signature value: t=<unix seconds>,v1=<hex HMAC-SHA256 of "<t>.<body>">.
+
+    The receiver recomputes it with its copy of the secret and compares (hmac.compare_digest);
+    the timestamp lets it reject old, replayed requests.
+    """
+    mac = hmac.new(secret.encode(), f"{timestamp}.".encode() + body, hashlib.sha256).hexdigest()
+    return f"t={timestamp},v1={mac}"
+
+
+def _send(url, item, attempt, secret):
     """POST the payload. Returns (status_code or None, error or None)."""
-    req = urllib.request.Request(url, data=item["payload"].encode(), method="POST", headers={
+    body = item["payload"].encode()
+    req = urllib.request.Request(url, data=body, method="POST", headers={
         "Content-Type": "application/json",
         "X-Webhook-Event-Id": item["event_id"],
         "X-Webhook-Event-Type": item.get("event_type", ""),
         "X-Webhook-Attempt": str(attempt),
+        "X-Webhook-Signature": signature(secret, int(time.time()), body),
     })
     try:
         with _opener.open(req, timeout=HTTP_TIMEOUT) as resp:
@@ -113,12 +130,18 @@ def _process(record):
     if (item.get("deliveries") or {}).get(endpoint_id, {}).get("status") == DELIVERED:
         return False  # SQS is at-least-once: this is a duplicate
 
+    endpoint = endpoints.get_item(
+        Key={"producer_id": item["producer_id"], "endpoint_id": endpoint_id}).get("Item") or {}
+    secret = endpoint.get("signing_secret")
+
     reason = _unsafe_reason(url)
+    if not secret:
+        reason = "endpoint deleted or has no signing secret: cannot sign the webhook"
     if reason:
         _record_result(event_id, endpoint_id, FAILED, attempt, None, reason)
         status, retry, code = FAILED, False, None
     else:
-        code, error = _send(url, item, attempt)
+        code, error = _send(url, item, attempt, secret)
         status, retry = _classify(code, attempt)
         _record_result(event_id, endpoint_id, status, attempt, code, error)
 

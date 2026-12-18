@@ -33,6 +33,9 @@ delivery-tracking logic.
   and the status of every delivery.
 - **Reliable delivery**: SQS with retries, a DLQ, and idempotency keys so a
   repeated request does not create a duplicate event.
+- **Signed webhooks**: every delivery carries an `X-Webhook-Signature`
+  (HMAC-SHA256 with a per-endpoint secret), so receivers can check that a
+  request really comes from WebhookRelay and wasn't changed.
 - **SSRF protection**: only public HTTPS URLs are accepted, checked again before
   every delivery, and redirects are not followed.
 - **Monitoring**: CloudWatch alarms for a non-empty DLQ and delivery errors, and
@@ -52,6 +55,28 @@ delivery-tracking logic.
 | GET    | `/events`                   | List your events                   |
 | GET    | `/events/{event_id}`        | Show one event and its deliveries  |
 | POST   | `/mock-receiver`            | Test destination                   |
+
+## Verifying webhooks
+
+`POST /endpoints` returns a `signing_secret` (`whsec_…`) once; store it in your
+receiver. Every delivery has this header:
+
+```
+X-Webhook-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256 of "<t>.<raw body>">
+```
+
+Check it on the **raw** request body, before parsing the JSON:
+
+```python
+import hashlib, hmac, time
+
+def verify(secret: str, header: str, raw_body: bytes, tolerance=300) -> bool:
+    parts = dict(p.split("=", 1) for p in header.split(","))
+    if abs(time.time() - int(parts["t"])) > tolerance:  # reject old, replayed requests
+        return False
+    expected = hmac.new(secret.encode(), f"{parts['t']}.".encode() + raw_body, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, parts["v1"])
+```
 
 ## Tech stack
 

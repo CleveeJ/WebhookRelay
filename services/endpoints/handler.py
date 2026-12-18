@@ -4,6 +4,7 @@ import hashlib
 import ipaddress
 import json
 import os
+import secrets
 import socket
 import uuid
 from datetime import datetime, timezone
@@ -126,13 +127,23 @@ def handler(event, context):
         return response(400, {"error": "url hostname or port is invalid or could not be resolved"})
 
     endpoint_id = "ep_" + uuid.uuid4().hex
+    # Used by the delivery Lambda to sign every webhook (HMAC-SHA256). Stored as is, because
+    # signing needs the real value; returned only here and never by GET /endpoints or in logs.
+    signing_secret = "whsec_" + secrets.token_hex(32)
     endpoints.put_item(
         Item={
             "producer_id": producer_id,
             "endpoint_id": endpoint_id,
             "url": url,
             "active": True,
+            "signing_secret": signing_secret,
             "created_at": datetime.now(timezone.utc).isoformat(),
         }
     )
-    return response(201, {"endpoint_id": endpoint_id, "url": url, "active": True})
+    return response(201, {
+        "endpoint_id": endpoint_id,
+        "url": url,
+        "active": True,
+        "signing_secret": signing_secret,
+        "note": "Store this secret now; it is shown only once. Use it to verify X-Webhook-Signature.",
+    })

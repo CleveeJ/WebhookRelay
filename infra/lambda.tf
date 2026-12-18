@@ -51,8 +51,9 @@ module "delivery" {
   log_retention_days = var.log_retention_days
 
   environment = {
-    EVENTS_TABLE = aws_dynamodb_table.events.name
-    HTTP_TIMEOUT = tostring(var.delivery_http_timeout)
+    EVENTS_TABLE    = aws_dynamodb_table.events.name
+    ENDPOINTS_TABLE = aws_dynamodb_table.endpoints.name
+    HTTP_TIMEOUT    = tostring(var.delivery_http_timeout)
   }
 }
 

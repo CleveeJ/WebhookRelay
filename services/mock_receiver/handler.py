@@ -18,6 +18,7 @@ def handler(event, context):
         "x-webhook-event-id": event_id,
         "x-webhook-event-type": headers.get("x-webhook-event-type"),
         "x-webhook-attempt": headers.get("x-webhook-attempt"),
+        "x-webhook-signature": headers.get("x-webhook-signature"),
         "body": event.get("body"),
     }))
 
